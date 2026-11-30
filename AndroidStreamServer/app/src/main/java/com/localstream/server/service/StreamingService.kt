@@ -22,6 +22,7 @@ class StreamingService : Service() {
     companion object {
         private const val CHANNEL_ID = "local_streaming_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val TIME_LIMIT_NOTIFICATION_ID = 1002
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_RESTART = "ACTION_RESTART"
@@ -141,6 +142,36 @@ class StreamingService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ lets a dataSync service run for about 6 hours a day in the background,
+     * then calls this. The service has to stop within seconds or the app crashes.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        addLog("Android's background time limit was reached. Open the app and tap Start Server.")
+        stopServer()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        showTimeLimitNotification()
+    }
+
+    private fun showTimeLimitNotification() {
+        val openApp = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val message = "Android's background time limit was reached. Open the app and tap Start Server."
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Streaming server stopped")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentIntent(openApp)
+            .setAutoCancel(true)
+            .build()
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(TIME_LIMIT_NOTIFICATION_ID, notification)
     }
 
     private fun restartServer(port: Int, pin: String, pinAuthEnabled: Boolean, useHttps: Boolean, rateLimit: Int, maxFailed: Int) {

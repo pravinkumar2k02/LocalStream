@@ -6,6 +6,17 @@ An end-to-end, high-security local media streaming solution consisting of:
 
 ---
 
+## What's New in Android app v1.1.0
+
+- **Fits all screen sizes:** on narrow phones the Start Server button, port badge, rate limit buttons and pairing buttons no longer collapse or slide off screen. Tablets and landscape use a centred layout.
+- **Readable status bar:** the clock and icons are no longer white on white.
+- **Android 15+ background limit:** instead of crashing when Android's daily background time limit (about 6 hours) runs out, the server now stops and shows a notification.
+- Built for Android 16 (API 36). Android 8.0 or newer is required.
+
+The Windows player is unchanged. Download it from the [v1.0.6 release](https://github.com/pravinkumar2k02/LocalStream/releases/tag/v1.0.6).
+
+---
+
 ## 🔒 Security Architecture (Option B)
 
 ```

@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.*
@@ -18,8 +19,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.*
@@ -32,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -39,14 +43,20 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.localstream.server.model.DeviceSession
 import com.localstream.server.model.MediaFile
+import com.localstream.server.ui.LabelWithControl
+import com.localstream.server.ui.StatusTag
 import com.localstream.server.ui.StreamingViewModel
 import com.localstream.server.ui.theme.LocalStreamServerTheme
+
+private val MAX_CONTENT_WIDTH = 720.dp
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: StreamingViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Picks light or dark system bar icons to match the theme, so they stay visible
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         // Request notification permission on Android 13+
@@ -64,7 +74,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(viewModel: StreamingViewModel) {
     val context = LocalContext.current
@@ -105,11 +115,24 @@ fun MainScreen(viewModel: StreamingViewModel) {
     }
 
     Scaffold(
+        // safeDrawing also keeps content clear of camera cutouts in landscape
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Local Stream Server", fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.padding(end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Local Stream Server",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 19.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
@@ -118,10 +141,12 @@ fun MainScreen(viewModel: StreamingViewModel) {
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = if (isRunning) (if (isHttps) "HTTPS ACTIVE" else "HTTP ACTIVE") else "STOPPED",
+                                text = if (isRunning) (if (isHttps) "HTTPS" else "HTTP") else "STOPPED",
                                 color = if (isRunning) Color.Black else Color.White,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -132,11 +157,17 @@ fun MainScreen(viewModel: StreamingViewModel) {
             )
         }
     ) { innerPadding ->
-        LazyColumn(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp),
+        ) {
+        // On tablets and in landscape, keep the cards a readable width and centred. Using
+        // padding (not a narrower list) lets a swipe anywhere on screen still scroll.
+        val sidePadding = maxOf(16.dp, (maxWidth - MAX_CONTENT_WIDTH) / 2)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = sidePadding),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item { Spacer(modifier = Modifier.height(2.dp)) }
@@ -175,37 +206,39 @@ fun MainScreen(viewModel: StreamingViewModel) {
                     elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = if (isRunning) (if (isHttps) "🔒 HTTPS Encrypted Server" else "⚡ HTTP Server Active") else "Server Idle",
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 15.sp
-                                )
-                                Text(
-                                    text = if (isRunning) "Listening on port $port" else "Configure settings and click Start",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        LabelWithControl(
+                            stackBelow = 360.dp,
+                            label = {
+                                Column {
+                                    Text(
+                                        text = if (isRunning) (if (isHttps) "🔒 HTTPS Encrypted Server" else "⚡ HTTP Server Active") else "Server Idle",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp
+                                    )
+                                    Text(
+                                        text = if (isRunning) "Listening on port $port" else "Configure settings and click Start",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            },
+                            control = { stacked ->
+                                Button(
+                                    onClick = { viewModel.toggleServer() },
+                                    modifier = if (stacked) Modifier.fillMaxWidth() else Modifier,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isRunning) Color(0xFFD32F2F) else Color(0xFF00C853)
+                                    )
+                                ) {
+                                    Icon(
+                                        if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        contentDescription = null
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (isRunning) "Stop" else "Start Server")
+                                }
                             }
-                            Button(
-                                onClick = { viewModel.toggleServer() },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (isRunning) Color(0xFFD32F2F) else Color(0xFF00C853)
-                                )
-                            ) {
-                                Icon(
-                                    if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    contentDescription = null
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (isRunning) "Stop" else "Start Server")
-                            }
-                        }
+                        )
 
                         if (isRunning) {
                             Spacer(modifier = Modifier.height(12.dp))
@@ -228,7 +261,7 @@ fun MainScreen(viewModel: StreamingViewModel) {
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(addr.displayName, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             Text(fullUrl, fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                         }
@@ -261,14 +294,15 @@ fun MainScreen(viewModel: StreamingViewModel) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.QrCodeScanner, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(modifier = Modifier.width(8.dp))
+                                // Wraps within the card at large font sizes
                                 Text("Device Authorization (QR Pairing)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // QR Scan Action Buttons
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // QR Scan Action Buttons: the second one wraps when both will not fit
+                        FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
                                     val options = ScanOptions().apply {
@@ -348,25 +382,16 @@ fun MainScreen(viewModel: StreamingViewModel) {
                         // HTTPS Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text("End-to-End HTTPS / TLS 1.3", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Surface(
-                                        color = if (useHttps) Color(0xFF00C853).copy(alpha = 0.15f) else Color.Gray.copy(alpha = 0.15f),
-                                        shape = RoundedCornerShape(4.dp)
-                                    ) {
-                                        Text(
-                                            text = if (useHttps) "PORT 8443 (SECURE)" else "PORT 8080 (PLAIN)",
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (useHttps) Color(0xFF00C853) else Color.Gray,
-                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                        )
-                                    }
+                                    StatusTag(
+                                        text = if (useHttps) "PORT 8443 (SECURE)" else "PORT 8080 (PLAIN)",
+                                        active = useHttps
+                                    )
                                 }
                                 Text(
                                     text = if (isRunning) {
@@ -392,46 +417,22 @@ fun MainScreen(viewModel: StreamingViewModel) {
                         Spacer(modifier = Modifier.height(8.dp))
 
                         // Rate Limit Setting
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("Request Rate Limit", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text("Max requests per second per IP", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { viewModel.setRateLimit(rateLimit - 5) }) {
-                                    Icon(Icons.Default.Remove, contentDescription = "Decrease")
-                                }
-                                Text("$rateLimit req/s", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                                IconButton(onClick = { viewModel.setRateLimit(rateLimit + 5) }) {
-                                    Icon(Icons.Default.Add, contentDescription = "Increase")
-                                }
-                            }
-                        }
+                        StepperSetting(
+                            title = "Request Rate Limit",
+                            description = "Max requests per second per IP",
+                            value = "$rateLimit req/s",
+                            onDecrease = { viewModel.setRateLimit(rateLimit - 5) },
+                            onIncrease = { viewModel.setRateLimit(rateLimit + 5) }
+                        )
 
                         // Max Failed Auth Attempts
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("Brute Force Ban Threshold", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text("Auto-ban IP for 60s after failed attempts", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { viewModel.setMaxFailedAttempts(maxFailedAttempts - 1) }) {
-                                    Icon(Icons.Default.Remove, contentDescription = "Decrease")
-                                }
-                                Text("$maxFailedAttempts attempts", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                                IconButton(onClick = { viewModel.setMaxFailedAttempts(maxFailedAttempts + 1) }) {
-                                    Icon(Icons.Default.Add, contentDescription = "Increase")
-                                }
-                            }
-                        }
+                        StepperSetting(
+                            title = "Brute Force Ban Threshold",
+                            description = "Auto-ban IP for 60s after failed attempts",
+                            value = "$maxFailedAttempts attempts",
+                            onDecrease = { viewModel.setMaxFailedAttempts(maxFailedAttempts - 1) },
+                            onIncrease = { viewModel.setMaxFailedAttempts(maxFailedAttempts + 1) }
+                        )
 
                         Spacer(modifier = Modifier.height(8.dp))
                         HorizontalDivider()
@@ -440,25 +441,16 @@ fun MainScreen(viewModel: StreamingViewModel) {
                         // 4-Digit PIN Authentication Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text("4-Digit PIN Authentication", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Surface(
-                                        color = if (pinAuthEnabled) Color(0xFF00C853).copy(alpha = 0.15f) else Color.Gray.copy(alpha = 0.15f),
-                                        shape = RoundedCornerShape(4.dp)
-                                    ) {
-                                        Text(
-                                            text = if (pinAuthEnabled) "PIN ACTIVE" else "PIN OFF (QR ONLY)",
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (pinAuthEnabled) Color(0xFF00C853) else Color.Gray,
-                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                        )
-                                    }
+                                    StatusTag(
+                                        text = if (pinAuthEnabled) "PIN ACTIVE" else "PIN OFF (QR ONLY)",
+                                        active = pinAuthEnabled
+                                    )
                                 }
                                 Text(
                                     text = if (pinAuthEnabled) {
@@ -487,7 +479,7 @@ fun MainScreen(viewModel: StreamingViewModel) {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text("Current 4-Digit PIN", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text(
                                         text = pin,
@@ -519,22 +511,26 @@ fun MainScreen(viewModel: StreamingViewModel) {
                     elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Media Folder", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        LabelWithControl(
+                            stackBelow = 300.dp,
+                            label = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Media Folder", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                }
+                            },
+                            control = { stacked ->
+                                Button(
+                                    onClick = { folderPickerLauncher.launch(null) },
+                                    modifier = if (stacked) Modifier.fillMaxWidth() else Modifier
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (folderName != null) "Change Folder" else "Pick Folder")
+                                }
                             }
-                            Button(onClick = { folderPickerLauncher.launch(null) }) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (folderName != null) "Change Folder" else "Pick Folder")
-                            }
-                        }
+                        )
 
                         Spacer(modifier = Modifier.height(8.dp))
                         if (folderName != null) {
@@ -576,7 +572,12 @@ fun MainScreen(viewModel: StreamingViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Discovered Files (${files.size})", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(
+                        "Discovered Files (${files.size})",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
                     if (folderName != null) {
                         TextButton(onClick = {
                             viewModel.selectedFolderUri.value?.let { viewModel.scanFolder(it) }
@@ -639,6 +640,7 @@ fun MainScreen(viewModel: StreamingViewModel) {
 
             item { Spacer(modifier = Modifier.height(20.dp)) }
         }
+        }
     }
 
     // Manual Token Input Dialog
@@ -647,7 +649,10 @@ fun MainScreen(viewModel: StreamingViewModel) {
             onDismissRequest = { showManualTokenDialog = false },
             title = { Text("Authorize Device Manually") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text("Paste the session token displayed on your laptop screen:", fontSize = 12.sp)
                     OutlinedTextField(
                         value = manualTokenInput,
@@ -687,6 +692,44 @@ fun MainScreen(viewModel: StreamingViewModel) {
     }
 }
 
+/** A setting with minus and plus buttons that drop below the text on narrow screens. */
+@Composable
+private fun StepperSetting(
+    title: String,
+    description: String,
+    value: String,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit
+) {
+    LabelWithControl(
+        stackBelow = 360.dp,
+        label = {
+            Column {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(description, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        control = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onDecrease) {
+                    Icon(Icons.Default.Remove, contentDescription = "Decrease")
+                }
+                Text(
+                    value,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                IconButton(onClick = onIncrease) {
+                    Icon(Icons.Default.Add, contentDescription = "Increase")
+                }
+            }
+        }
+    )
+}
+
 @Composable
 fun DeviceSessionRow(device: DeviceSession, onRevoke: () -> Unit) {
     Row(
@@ -699,7 +742,7 @@ fun DeviceSessionRow(device: DeviceSession, onRevoke: () -> Unit) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
                     .size(8.dp)
@@ -717,12 +760,13 @@ fun DeviceSessionRow(device: DeviceSession, onRevoke: () -> Unit) {
                 )
             }
         }
-        IconButton(onClick = onRevoke, modifier = Modifier.size(28.dp)) {
+        IconButton(onClick = onRevoke, modifier = Modifier.size(40.dp)) {
             Icon(Icons.Default.Close, contentDescription = "Revoke Device", tint = Color(0xFFD32F2F))
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MediaFileRow(file: MediaFile) {
     Card(
@@ -768,21 +812,20 @@ fun MediaFileRow(file: MediaFile) {
                     text = file.name,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
-                    maxLines = 1
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(2.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
-                        Text(file.mimeType, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text(file.mimeType, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                     Text(file.getFormattedSize(), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(modifier = Modifier.width(8.dp))
                     Text("ID: ${file.id}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
