@@ -6,6 +6,18 @@ An end-to-end, high-security local media streaming solution consisting of:
 
 ---
 
+## What's New in Android app v2.0.0
+
+- **New design:** Material 3 Expressive with **Server**, **Files** and **Settings** screens, wallpaper colours, light and dark themes, a side rail on tablets and in landscape, and a new icon.
+- **Remembers your setup:** the shared folder, settings and paired laptops survive an app restart. Pairing while the server was off used to be lost.
+- **No daily time limit:** the server now runs as a "connected device" service, and the phone stays awake while a laptop is being served.
+- **Honest status:** if the port cannot be opened, the app says so.
+- **Faster, searchable file list.**
+
+The connection protocol is unchanged, so the laptop players keep working. Building needs JDK 21 and the Android 37.1 SDK.
+
+---
+
 ## What's New in Android app v1.1.0
 
 - **Fits all screen sizes:** on narrow phones the Start Server button, port badge, rate limit buttons and pairing buttons no longer collapse or slide off screen. Tablets and landscape use a centred layout.
@@ -46,7 +58,7 @@ The Windows player is unchanged. Download it from the [v1.0.6 release](https://g
 ### Security & Privacy Highlights:
 - **End-to-End Transport Encryption**: Full **TLS 1.3 / HTTPS** encryption using in-memory RSA-2048 certificate generation on Android. Prevents eavesdropping and packet sniffing on open Wi-Fi / Hotspot networks.
 - **Dynamic 256-bit Session Tokens**: Laptop generates cryptographically random 256-bit tokens (`secrets.token_hex(32)`).
-- **Camera QR Code Pairing**: Zero-friction pairing: user taps **"📷 Scan Laptop QR"** on phone and points at laptop screen to authorize.
+- **Camera QR Code Pairing**: Zero-friction pairing: user taps **"Scan QR code"** on phone and points at laptop screen to authorize.
 - **Multi-Device Live Sessions**: Multiple devices (laptop, tablet, TV) can be paired and stream concurrently without disconnecting existing sessions. Devices can be revoked individually from the Android UI.
 - **Configurable Rate Limiting & Brute-Force Defense**: Built-in sliding-window limiter with customizable requests-per-second and maximum failed attempt thresholds before automatic IP temporary bans (HTTP 429 / 403).
 - **Scoped Storage Isolation**: The Android app uses Android Storage Access Framework (SAF) in read-only mode for the chosen folder. No client or remote entity can access other storage or write to device memory.
@@ -81,11 +93,14 @@ LocalStream/
 │   │   │   ├── server/StreamingHttpServer.kt      # Multi-threaded HTTPS/HTTP server with Range & Auth
 │   │   │   ├── server/CertificateHelper.kt        # In-memory RSA-2048 & X.509 TLS certificate builder
 │   │   │   ├── server/RateLimiter.kt              # Sliding window & brute-force IP rate limiter
-│   │   │   ├── service/StreamingService.kt        # Foreground service with multi-device state
+│   │   │   ├── server/SessionStore.kt             # Saved list of paired devices
+│   │   │   ├── data/AppState.kt                   # Saved settings, shared folder and activity log
+│   │   │   ├── service/StreamingService.kt        # Foreground service that runs the server
 │   │   │   ├── util/StorageHelper.kt              # Storage Access Framework folder scanning
 │   │   │   ├── util/NetworkUtils.kt               # Hotspot & Wi-Fi IP address resolution
-│   │   │   ├── ui/StreamingViewModel.kt           # Reactive state, QR scan handler & session management
-│   │   │   └── MainActivity.kt                    # Jetpack Compose UI with ZXing QR Camera Scanner
+│   │   │   ├── ui/StreamingViewModel.kt           # QR scan handling and screen actions
+│   │   │   ├── ui/ServerScreen.kt, FilesScreen.kt, SettingsScreen.kt
+│   │   │   └── MainActivity.kt                    # Navigation between the screens
 │   │   ├── src/test/java/                         # Unit tests
 │   │   └── AndroidManifest.xml                    # Camera and foreground service permissions
 │   └── build.gradle.kts                           # BouncyCastle and ZXing dependencies
@@ -107,9 +122,9 @@ LocalStream/
    - Turn on Hotspot or connect both phone and laptop to the same Wi-Fi network.
 3. **Select Folder & Start Server**:
    - Open **Local Stream Server**.
-   - Tap **"Pick Folder"** and choose any directory containing movies or audio.
-   - Adjust **Security & Rate Limiting** settings if desired (HTTPS toggle, PIN auth toggle, req/s limit).
-   - Tap **"Start Server"**. The app displays the active server addresses (e.g. `https://192.168.43.1:8443` or `http://192.168.43.1:8080`).
+   - On **Files**, tap **"Choose folder"** and pick a folder with movies or music.
+   - Change HTTPS, PIN and rate limits on **Settings** if you want to.
+   - On **Server**, tap **"Start server"**. The app shows the addresses to use (e.g. `https://192.168.43.1:8443` or `http://192.168.43.1:8080`).
 
 ---
 
@@ -128,8 +143,8 @@ You can run the player on any Windows laptop/PC using either method:
 
 ### Step 3: Pairing & Streaming
 1. Click **"📱 Pair (QR)"** in the top bar of the laptop player.
-2. On your phone, tap **"📷 Scan Laptop QR"** and point the camera at the QR code on the laptop screen.
-   - The phone immediately displays: `Authorized: <Your-Laptop-Name>`.
+2. On your phone, tap **"Scan QR code"** and point the camera at the QR code on the laptop screen.
+   - The phone shows: `Paired with <Your-Laptop-Name>`.
    - The existing connection remains active even if other devices are already connected.
 3. On the laptop, click **"✅ Use This Token & Connect"** (or click **"⚡ Connect"**).
 4. Browse or filter the file list, and click **▶ Play** (or double-click any row).

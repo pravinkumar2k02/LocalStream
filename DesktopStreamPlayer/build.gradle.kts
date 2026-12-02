@@ -1,11 +1,20 @@
+import java.util.Properties
+
 plugins {
     java
     application
     id("org.openjfx.javafxplugin") version "0.1.0"
 }
 
-allprojects {
-    layout.buildDirectory.set(file("C:/Users/p.k.palanisamy/AppData/Local/Temp/DesktopStreamPlayer_build/${project.name}"))
+// Optional: set build.root in local.properties to keep build output out of synced folders
+val localBuildRoot: String? = rootProject.file("local.properties")
+    .takeIf { it.exists() }
+    ?.let { file -> Properties().apply { file.inputStream().use { load(it) } }.getProperty("build.root") }
+
+if (localBuildRoot != null) {
+    allprojects {
+        layout.buildDirectory.set(file("$localBuildRoot/${project.name}"))
+    }
 }
 
 group = "com.localstream.player"

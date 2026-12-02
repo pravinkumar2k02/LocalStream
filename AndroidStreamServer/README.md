@@ -13,7 +13,8 @@ An Android application that allows users to pick any folder on their device and 
   - Automatically generates a 4-digit PIN token (with one-click regeneration and clipboard copying).
   - Protects both `GET /files` and `GET /stream/{id}`.
   - Accepts the PIN via query param `?pin=...`, header `X-PIN: ...`, or header `Authorization: Bearer ...`.
-- **Foreground Service**: Keeps the streaming server running even when the device screen is off or the app is minimized.
+- **Foreground Service**: Keeps the server running with the screen off or the app minimized, as a "connected device" service without Android's daily time limit.
+- **Paired devices**: Tokens from QR pairing are saved, and work again after the app restarts.
 - **Hotspot & Network Detection**: Automatically detects device IP addresses on Hotspot (`192.168.43.1`, `ap0`, `softap0`, `rndis0`) and Wi-Fi (`wlan0`).
 
 ---

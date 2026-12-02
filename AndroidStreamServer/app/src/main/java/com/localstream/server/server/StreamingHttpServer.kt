@@ -1,13 +1,15 @@
 package com.localstream.server.server
 
-import android.content.Context
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.google.gson.Gson
-import com.localstream.server.model.DeviceSession
 import com.localstream.server.model.MediaFile
-import kotlinx.coroutines.*
-import java.io.*
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.Closeable
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -16,6 +18,25 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/** A media file opened for reading. */
+class OpenedMedia(val length: Long, val stream: FileInputStream, private val owner: Closeable? = null) : Closeable {
+    override fun close() {
+        runCatching { stream.close() }
+        runCatching { owner?.close() }
+    }
+}
+
+/** Settings that can change while the server runs. */
+data class AccessRules(
+    val pin: String,
+    val pinAuthEnabled: Boolean,
+    val requestsPerSecond: Int,
+    val maxFailedAttempts: Int,
+    val banSeconds: Int = 60
+)
 
 /**
  * High-performance, lightweight embedded HTTP/HTTPS server supporting:
@@ -26,397 +47,284 @@ import java.util.concurrent.Executors
  * - CORS headers for cross-origin browser/client requests
  */
 class StreamingHttpServer(
-    private val context: Context,
-    val port: Int = 8080,
-    var pin: String = "8492",
-    var pinAuthEnabled: Boolean = false,
-    var useHttps: Boolean = false,
-    var maxRequestsPerSecond: Int = 30,
-    var maxFailedAttempts: Int = 5,
-    var banDurationSeconds: Int = 60
+    private val requestedPort: Int,
+    val useHttps: Boolean,
+    private val sessions: SessionStore,
+    private val openMedia: (MediaFile) -> OpenedMedia?,
+    rules: AccessRules,
+    private val onLog: (String) -> Unit = {},
+    /** Called with the number of requests being served, so the phone can be kept awake. */
+    private val onActivity: (Int) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "StreamingHttpServer"
-        private const val BUFFER_SIZE = 64 * 1024 // 64 KB buffer
+        private const val BUFFER_SIZE = 64 * 1024
+        private const val MAX_LINE = 8 * 1024
+        private const val MAX_HEADERS = 100
     }
 
-    private val filesMap = ConcurrentHashMap<String, MediaFile>()
-    val authorizedSessions = ConcurrentHashMap<String, DeviceSession>()
-    val rateLimiter = RateLimiter(maxRequestsPerSecond, maxFailedAttempts, banDurationSeconds)
+    @Volatile
+    private var rules: AccessRules = rules
+    private val rateLimiter = RateLimiter(rules.requestsPerSecond, rules.maxFailedAttempts, rules.banSeconds)
+
+    @Volatile
+    private var files: List<MediaFile> = emptyList()
 
     private val gson = Gson()
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
-    private var isRunning = false
+
+    @Volatile
+    private var running = false
     private val threadPool = Executors.newFixedThreadPool(16)
-    private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val clients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val activeRequests = AtomicInteger()
 
-    // Request listener for UI log display
-    var onRequestLogged: ((String) -> Unit)? = null
-    var onSessionUpdated: (() -> Unit)? = null
+    val port: Int get() = serverSocket?.localPort ?: requestedPort
 
-    fun updateFiles(files: List<MediaFile>) {
-        filesMap.clear()
-        for (f in files) {
-            filesMap[f.id] = f
-        }
-        log("Updated server file library with ${files.size} items.")
+    fun updateFiles(newFiles: List<MediaFile>) {
+        files = newFiles
+        log("File library updated: ${newFiles.size} files")
     }
 
-    fun authorizeDevice(token: String, clientName: String): DeviceSession {
-        val session = DeviceSession(token = token, clientName = clientName)
-        authorizedSessions[token] = session
-        log("Authorized device: '$clientName' (Token: ${token.take(8)}...)")
-        onSessionUpdated?.invoke()
-        return session
+    fun updateRules(newRules: AccessRules) {
+        rules = newRules
+        rateLimiter.maxRequestsPerSecond = newRules.requestsPerSecond
+        rateLimiter.maxFailedAttempts = newRules.maxFailedAttempts
+        rateLimiter.banDurationSeconds = newRules.banSeconds
     }
 
-    fun revokeDevice(token: String) {
-        val removed = authorizedSessions.remove(token)
-        if (removed != null) {
-            log("Revoked device session: '${removed.clientName}'")
-            onSessionUpdated?.invoke()
-        }
-    }
-
-    fun updateRateLimitSettings(reqPerSec: Int, maxFailed: Int, banSec: Int) {
-        this.maxRequestsPerSecond = reqPerSec
-        this.maxFailedAttempts = maxFailed
-        this.banDurationSeconds = banSec
-        rateLimiter.maxRequestsPerSecond = reqPerSec
-        rateLimiter.maxFailedAttempts = maxFailed
-        rateLimiter.banDurationSeconds = banSec
-        log("Rate limits updated: $reqPerSec req/s, max $maxFailed failed attempts, $banSec s ban.")
-    }
-
+    /**
+     * Opens the port. Generating the certificate takes a moment, so call this off the UI thread.
+     * Throws when the server cannot start, for example because the port is in use.
+     */
     fun start() {
-        if (isRunning) return
-        isRunning = true
-
-        serverScope.launch {
-            try {
-                if (useHttps) {
-                    val (sslContext, _) = CertificateHelper.generateSelfSignedSslContext()
-                    val sslFactory = sslContext.serverSocketFactory
-                    serverSocket = sslFactory.createServerSocket(port)
-                    log("Secure HTTPS streaming server started on port $port with TLS 1.3 / RSA-2048.")
-                } else {
-                    serverSocket = ServerSocket(port)
-                    log("HTTP streaming server started on port $port. Ready for connections.")
+        val socket = if (useHttps) {
+            CertificateHelper.generateSelfSignedSslContext().first.serverSocketFactory.createServerSocket()
+        } else {
+            ServerSocket()
+        }
+        try {
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(requestedPort))
+        } catch (e: Exception) {
+            socket.close()
+            throw e
+        }
+        serverSocket = socket
+        running = true
+        thread(name = "stream-accept") {
+            while (running) {
+                try {
+                    val client = socket.accept()
+                    clients.add(client)
+                    threadPool.execute { handleClient(client) }
+                } catch (e: Exception) {
+                    if (running) Log.e(TAG, "Could not accept a connection", e)
+                    if (socket.isClosed) break
                 }
-
-                while (isRunning && serverSocket != null && !serverSocket!!.isClosed) {
-                    try {
-                        val clientSocket = serverSocket!!.accept()
-                        threadPool.execute {
-                            handleClient(clientSocket)
-                        }
-                    } catch (e: SocketException) {
-                        if (!isRunning) break
-                        Log.e(TAG, "Socket accept error", e)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Server loop exception", e)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start server on port $port", e)
-                log("Server start failed: ${e.message}")
             }
         }
+        log(
+            if (useHttps) "Secure HTTPS server started on port $port"
+            else "HTTP server started on port $port"
+        )
     }
 
     fun stop() {
-        isRunning = false
-        try {
-            serverSocket?.close()
-        } catch (e: Exception) {
-            e.printStackTrace()
+        if (!running) return
+        running = false
+        runCatching { serverSocket?.close() }
+        // Closing a TLS connection can block, so it is kept off the caller's thread
+        thread(name = "stream-close") {
+            clients.forEach { runCatching { it.close() } }
+            clients.clear()
+            threadPool.shutdownNow()
         }
-        serverSocket = null
-        log("Streaming server stopped.")
+        log("Streaming server stopped")
     }
 
     private fun handleClient(socket: Socket) {
         val clientIp = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: "unknown"
-
+        onActivity(activeRequests.incrementAndGet())
         try {
-            socket.soTimeout = 15000 // 15s timeout
-            val inputStream = BufferedInputStream(socket.getInputStream())
-            val outputStream = BufferedOutputStream(socket.getOutputStream())
+            socket.soTimeout = 15000
+            val input = BufferedInputStream(socket.getInputStream())
+            val out = BufferedOutputStream(socket.getOutputStream())
 
-            val reader = BufferedReader(InputStreamReader(inputStream, StandardCharsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
-
-            val parts = requestLine.split(" ")
+            val parts = (readLine(input) ?: return).split(" ")
             if (parts.size < 2) {
-                sendResponse(outputStream, 400, "Bad Request", "text/plain", "Bad Request".toByteArray())
-                return
+                return sendError(out, 400, "Bad Request", "Bad request")
             }
-
             val method = parts[0].uppercase()
             val rawPath = parts[1]
 
-            // 1. Rate Limiter & Brute-Force Check
+            val headers = mutableMapOf<String, String>()
+            for (i in 0 until MAX_HEADERS) {
+                val line = readLine(input)
+                if (line.isNullOrBlank()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                }
+            }
+
             when (val check = rateLimiter.checkRequest(clientIp)) {
                 is RateLimitResult.Banned -> {
-                    log("403 Forbidden - IP $clientIp is temporarily banned (${check.remainingSeconds}s remaining)")
-                    val json = "{\"error\":\"Too many failed attempts. IP banned for ${check.remainingSeconds} more seconds.\"}"
-                    sendResponse(outputStream, 403, "Forbidden", "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8))
-                    return
+                    log("403: $clientIp is banned for ${check.remainingSeconds}s more")
+                    return sendError(out, 403, "Forbidden", "Too many failed attempts. IP banned for ${check.remainingSeconds} more seconds.")
                 }
                 is RateLimitResult.RateExceeded -> {
-                    log("429 Too Many Requests - IP $clientIp exceeded rate limit ($maxRequestsPerSecond req/s)")
-                    val json = "{\"error\":\"Rate limit exceeded. Please slow down.\"}"
-                    sendResponse(outputStream, 429, "Too Many Requests", "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8))
-                    return
+                    log("429: $clientIp sent more than ${rules.requestsPerSecond} requests a second")
+                    return sendError(out, 429, "Too Many Requests", "Rate limit exceeded. Please slow down.")
                 }
-                is RateLimitResult.Allowed -> {
-                    // Proceed
-                }
+                is RateLimitResult.Allowed -> {}
             }
 
-            // Parse headers
-            val headers = mutableMapOf<String, String>()
-            var headerLine: String?
-            while (reader.readLine().also { headerLine = it } != null) {
-                if (headerLine.isNullOrBlank()) break
-                val colon = headerLine!!.indexOf(':')
-                if (colon > 0) {
-                    val key = headerLine!!.substring(0, colon).trim().lowercase()
-                    val value = headerLine!!.substring(colon + 1).trim()
-                    headers[key] = value
-                }
-            }
+            val path = rawPath.substringBefore('?')
+            val query = parseQueryParams(rawPath.substringAfter('?', ""))
 
-            // Parse path and query parameters
-            val questionMark = rawPath.indexOf('?')
-            val path = if (questionMark >= 0) rawPath.substring(0, questionMark) else rawPath
-            val queryStr = if (questionMark >= 0) rawPath.substring(questionMark + 1) else ""
-            val queryParams = parseQueryParams(queryStr)
+            if (method == "OPTIONS") return sendCorsOptionsResponse(out)
 
-            // Handle CORS OPTIONS preflight
-            if (method == "OPTIONS") {
-                sendCorsOptionsResponse(outputStream)
-                return
-            }
-
-            // 2. Cryptographic Token / PIN Security Verification
-            val requestToken = queryParams["token"]
-                ?: queryParams["pin"]
+            val token = query["token"]
+                ?: query["pin"]
                 ?: headers["x-auth-token"]
                 ?: headers["x-pin"]
                 ?: headers["authorization"]?.removePrefix("Bearer ")?.trim()
 
-            val isAuthorizedToken = requestToken != null && authorizedSessions.containsKey(requestToken)
-            val isLegacyPin = pinAuthEnabled && requestToken != null && requestToken == pin
+            val current = rules
+            val paired = token != null && sessions.isAuthorized(token)
+            val usedPin = current.pinAuthEnabled && token != null && token == current.pin
 
-            if (!isAuthorizedToken && !isLegacyPin) {
-                val isBanned = rateLimiter.recordFailedAuth(clientIp)
-                val errorMsg = if (!pinAuthEnabled && requestToken == pin) {
+            if (!paired && !usedPin) {
+                val banned = rateLimiter.recordFailedAuth(clientIp)
+                val message = if (!current.pinAuthEnabled && token == current.pin) {
                     "PIN authentication is currently disabled on the server. Please scan the QR code to pair, or turn ON the PIN toggle in the Android app."
                 } else {
                     "Unauthorized: Invalid or missing token/PIN"
                 }
-                log("401 Unauthorized - $errorMsg from $clientIp. ${if (isBanned) "IP BANNED!" else ""}")
-                val json = "{\"error\":\"$errorMsg\"}"
-                sendResponse(outputStream, 401, "Unauthorized", "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8))
-                return
+                log("401: $clientIp was not recognised${if (banned) " and is now banned" else ""}")
+                return sendError(out, 401, "Unauthorized", message)
             }
 
-            // Record successful authentication to clear failure counters
             rateLimiter.recordSuccessfulAuth(clientIp)
+            if (paired) sessions.seen(token!!, clientIp)
+            log("$method $path from $clientIp (range: ${headers["range"] ?: "none"})")
 
-            // Update session last seen
-            if (isAuthorizedToken) {
-                authorizedSessions[requestToken]?.apply {
-                    lastSeenAt = System.currentTimeMillis()
-                    this.ipAddress = clientIp
-                }
-            }
-
-            log("$method $path (IP: $clientIp, Range: ${headers["range"] ?: "none"})")
-
-            // 3. Route Requests
             when {
-                path == "/files" && method == "GET" -> {
-                    handleGetFiles(outputStream)
-                }
-                path.startsWith("/stream/") && (method == "GET" || method == "HEAD") -> {
-                    val fileId = path.removePrefix("/stream/")
-                    handleStream(outputStream, fileId, method, headers["range"])
-                }
-                path == "/status" && method == "GET" -> {
-                    val status = mapOf(
+                path == "/files" && method == "GET" -> handleGetFiles(out)
+                path.startsWith("/stream/") && (method == "GET" || method == "HEAD") ->
+                    handleStream(out, path.removePrefix("/stream/"), method, headers["range"])
+                path == "/status" && method == "GET" -> sendJson(
+                    out, 200, "OK",
+                    mapOf(
                         "server" to "LocalStream",
                         "status" to "online",
                         "https" to useHttps,
-                        "authorizedDevices" to authorizedSessions.size,
-                        "filesCount" to filesMap.size
+                        "authorizedDevices" to sessions.count,
+                        "filesCount" to files.size
                     )
-                    val json = gson.toJson(status)
-                    sendResponse(outputStream, 200, "OK", "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8))
-                }
-                else -> {
-                    val notFound = "{\"error\":\"Endpoint not found: $path\"}"
-                    sendResponse(outputStream, 404, "Not Found", "application/json; charset=utf-8", notFound.toByteArray(StandardCharsets.UTF_8))
-                }
+                )
+                else -> sendError(out, 404, "Not Found", "Endpoint not found: $path")
             }
-
-        } catch (e: SocketException) {
-            // Client closed connection during seek or disconnect - normal behavior in video streaming
+        } catch (_: SocketException) {
+            // Players close connections while seeking
         } catch (e: Exception) {
-            Log.e(TAG, "Error handling client request", e)
+            Log.d(TAG, "Request ended: ${e.message}")
         } finally {
-            try {
-                socket.close()
-            } catch (ignored: Exception) {}
+            runCatching { socket.close() }
+            clients.remove(socket)
+            onActivity(activeRequests.decrementAndGet())
         }
     }
 
-    private fun handleGetFiles(outputStream: OutputStream) {
-        val list = filesMap.values.map {
-            mapOf(
-                "id" to it.id,
-                "name" to it.name,
-                "mimeType" to it.mimeType,
-                "size" to it.size
-            )
+    private fun readLine(input: InputStream): String? {
+        val line = StringBuilder()
+        while (true) {
+            val next = input.read()
+            if (next == -1) return if (line.isEmpty()) null else line.toString()
+            if (next == '\n'.code) return line.toString()
+            if (next != '\r'.code) line.append(next.toChar())
+            if (line.length > MAX_LINE) throw IOException("Request line too long")
         }
-        val json = gson.toJson(list)
-        val data = json.toByteArray(StandardCharsets.UTF_8)
-        sendResponse(outputStream, 200, "OK", "application/json; charset=utf-8", data)
     }
 
-    private fun handleStream(outputStream: OutputStream, fileId: String, method: String, rangeHeader: String?) {
-        val mediaFile = filesMap[fileId]
-        if (mediaFile == null || mediaFile.uri == null) {
-            val err = "{\"error\":\"File ID not found: $fileId\"}"
-            sendResponse(outputStream, 404, "Not Found", "application/json; charset=utf-8", err.toByteArray(StandardCharsets.UTF_8))
-            return
-        }
+    private fun handleGetFiles(out: OutputStream) {
+        sendJson(
+            out, 200, "OK",
+            files.map { mapOf("id" to it.id, "name" to it.name, "mimeType" to it.mimeType, "size" to it.size) }
+        )
+    }
 
-        var pfd: ParcelFileDescriptor? = null
-        try {
-            pfd = context.contentResolver.openFileDescriptor(mediaFile.uri, "r")
-            if (pfd == null) {
-                val err = "{\"error\":\"Could not open file descriptor for $fileId\"}"
-                sendResponse(outputStream, 500, "Internal Server Error", "application/json; charset=utf-8", err.toByteArray(StandardCharsets.UTF_8))
+    private fun handleStream(out: OutputStream, fileId: String, method: String, rangeHeader: String?) {
+        val file = files.firstOrNull { it.id == fileId }
+            ?: return sendError(out, 404, "Not Found", "File ID not found: $fileId")
+        val media = try {
+            openMedia(file)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not open ${file.name}", e)
+            null
+        } ?: return sendError(out, 500, "Internal Server Error", "Could not open file $fileId")
+
+        media.use {
+            val total = media.length
+            val range = HttpRange.parse(rangeHeader, total)
+            if (range == null) {
+                out.write(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII)
+                )
+                out.flush()
                 return
             }
 
-            val totalLength = if (pfd.statSize > 0) pfd.statSize else mediaFile.size
-
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                // Parse Range Header for seeking
-                val rangeSpec = rangeHeader.removePrefix("bytes=").trim()
-                val parts = rangeSpec.split("-")
-                var start: Long = 0
-                var end: Long = totalLength - 1
-
-                try {
-                    if (parts[0].isNotEmpty()) {
-                        start = parts[0].toLong()
-                        if (parts.size > 1 && parts[1].isNotEmpty()) {
-                            end = parts[1].toLong()
-                        }
-                    } else if (parts.size > 1 && parts[1].isNotEmpty()) {
-                        // Suffix range: bytes=-500 (last 500 bytes)
-                        val suffix = parts[1].toLong()
-                        start = (totalLength - suffix).coerceAtLeast(0)
-                        end = totalLength - 1
-                    }
-                } catch (e: Exception) {
-                    start = 0
-                    end = totalLength - 1
+            val header = buildString {
+                if (range.isPartial) {
+                    append("HTTP/1.1 206 Partial Content\r\n")
+                    append("Content-Range: bytes ${range.start}-${range.end}/$total\r\n")
+                } else {
+                    append("HTTP/1.1 200 OK\r\n")
                 }
-
-                // Bounds validation
-                if (start >= totalLength || start > end) {
-                    val header = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
-                            "Content-Range: bytes */$totalLength\r\n" +
-                            "Content-Length: 0\r\n" +
-                            "Connection: close\r\n\r\n"
-                    outputStream.write(header.toByteArray(StandardCharsets.US_ASCII))
-                    outputStream.flush()
-                    return
-                }
-
-                end = end.coerceAtMost(totalLength - 1)
-                val contentLength = end - start + 1
-
-                val headers = StringBuilder()
-                headers.append("HTTP/1.1 206 Partial Content\r\n")
-                headers.append("Content-Type: ").append(mediaFile.mimeType).append("\r\n")
-                headers.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(totalLength).append("\r\n")
-                headers.append("Content-Length: ").append(contentLength).append("\r\n")
-                headers.append("Accept-Ranges: bytes\r\n")
-                headers.append("Access-Control-Allow-Origin: *\r\n")
-                headers.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
-                headers.append("Connection: close\r\n\r\n")
-
-                outputStream.write(headers.toString().toByteArray(StandardCharsets.US_ASCII))
-                outputStream.flush()
-
-                if (method == "GET") {
-                    streamFileRange(pfd, start, contentLength, outputStream)
-                }
-            } else {
-                // Full content request (HTTP 200 OK)
-                val headers = StringBuilder()
-                headers.append("HTTP/1.1 200 OK\r\n")
-                headers.append("Content-Type: ").append(mediaFile.mimeType).append("\r\n")
-                headers.append("Content-Length: ").append(totalLength).append("\r\n")
-                headers.append("Accept-Ranges: bytes\r\n")
-                headers.append("Access-Control-Allow-Origin: *\r\n")
-                headers.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
-                headers.append("Connection: close\r\n\r\n")
-
-                outputStream.write(headers.toString().toByteArray(StandardCharsets.US_ASCII))
-                outputStream.flush()
-
-                if (method == "GET") {
-                    streamFileRange(pfd, 0, totalLength, outputStream)
-                }
+                append("Content-Type: ${file.mimeType}\r\n")
+                append("Content-Length: ${range.length}\r\n")
+                append("Accept-Ranges: bytes\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
+                append("Connection: close\r\n\r\n")
             }
-
-        } catch (e: Exception) {
-            Log.e(TAG, "Error streaming file $fileId", e)
-        } finally {
-            try {
-                pfd?.close()
-            } catch (ignored: Exception) {}
+            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+            if (method == "GET") copyRange(media.stream, range.start, range.length, out)
         }
     }
 
-    private fun streamFileRange(pfd: ParcelFileDescriptor, offset: Long, length: Long, outputStream: OutputStream) {
-        FileInputStream(pfd.fileDescriptor).use { fis ->
-            val channel = fis.channel
-            channel.position(offset)
-
-            val buffer = ByteArray(BUFFER_SIZE)
-            var remaining = length
-
-            while (remaining > 0 && isRunning) {
-                val toRead = minOf(remaining, buffer.size.toLong()).toInt()
-                val bytesRead = fis.read(buffer, 0, toRead)
-                if (bytesRead == -1) break
-
-                outputStream.write(buffer, 0, bytesRead)
-                remaining -= bytesRead
-            }
-            outputStream.flush()
+    private fun copyRange(stream: FileInputStream, offset: Long, length: Long, out: OutputStream) {
+        stream.channel.position(offset)
+        val buffer = ByteArray(BUFFER_SIZE)
+        var remaining = length
+        while (remaining > 0 && running) {
+            val read = stream.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+            if (read == -1) break
+            out.write(buffer, 0, read)
+            remaining -= read
         }
+        out.flush()
     }
 
-    private fun sendResponse(out: OutputStream, code: Int, status: String, contentType: String, data: ByteArray) {
-        val response = "HTTP/1.1 $code $status\r\n" +
-                "Content-Type: $contentType\r\n" +
+    private fun sendError(out: OutputStream, code: Int, status: String, message: String) =
+        sendJson(out, code, status, mapOf("error" to message))
+
+    private fun sendJson(out: OutputStream, code: Int, status: String, body: Any) {
+        val data = gson.toJson(body).toByteArray(StandardCharsets.UTF_8)
+        val header = "HTTP/1.1 $code $status\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
                 "Content-Length: ${data.size}\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "Access-Control-Allow-Headers: *\r\n" +
                 "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
                 "Connection: close\r\n\r\n"
-
-        out.write(response.toByteArray(StandardCharsets.US_ASCII))
+        out.write(header.toByteArray(StandardCharsets.US_ASCII))
         out.write(data)
         out.flush()
     }
@@ -429,28 +337,21 @@ class StreamingHttpServer(
                 "Access-Control-Max-Age: 86400\r\n" +
                 "Content-Length: 0\r\n" +
                 "Connection: close\r\n\r\n"
-
         out.write(response.toByteArray(StandardCharsets.US_ASCII))
         out.flush()
     }
 
     private fun parseQueryParams(queryString: String): Map<String, String> {
-        val map = mutableMapOf<String, String>()
-        if (queryString.isBlank()) return map
-        val pairs = queryString.split("&")
-        for (pair in pairs) {
-            val idx = pair.indexOf("=")
-            if (idx > 0) {
-                val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-                map[key] = value
-            }
-        }
-        return map
+        if (queryString.isBlank()) return emptyMap()
+        return queryString.split("&").mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) null
+            else URLDecoder.decode(pair.substring(0, idx), "UTF-8") to URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+        }.toMap()
     }
 
     private fun log(message: String) {
         Log.d(TAG, message)
-        onRequestLogged?.invoke(message)
+        onLog(message)
     }
 }

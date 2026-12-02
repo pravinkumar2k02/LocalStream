@@ -1,87 +1,38 @@
 package com.localstream.server
 
+import com.localstream.server.server.HttpRange
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
-
-data class ParsedRange(
-    val start: Long,
-    val end: Long,
-    val contentLength: Long,
-    val isValid: Boolean
-)
-
-fun parseHttpRange(rangeHeader: String, totalLength: Long): ParsedRange {
-    if (!rangeHeader.startsWith("bytes=")) {
-        return ParsedRange(0, totalLength - 1, totalLength, true)
-    }
-
-    val spec = rangeHeader.removePrefix("bytes=").trim()
-    val parts = spec.split("-")
-    var start: Long = 0
-    var end: Long = totalLength - 1
-
-    try {
-        if (parts[0].isNotEmpty()) {
-            start = parts[0].toLong()
-            if (parts.size > 1 && parts[1].isNotEmpty()) {
-                end = parts[1].toLong()
-            }
-        } else if (parts.size > 1 && parts[1].isNotEmpty()) {
-            val suffix = parts[1].toLong()
-            start = (totalLength - suffix).coerceAtLeast(0)
-            end = totalLength - 1
-        }
-    } catch (e: Exception) {
-        return ParsedRange(0, 0, 0, false)
-    }
-
-    if (start >= totalLength || start > end) {
-        return ParsedRange(start, end, 0, false)
-    }
-
-    end = end.coerceAtMost(totalLength - 1)
-    val length = end - start + 1
-    return ParsedRange(start, end, length, true)
-}
 
 class RangeParserTest {
 
     @Test
     fun testStandardRangeRequest() {
-        val total = 10000L
-        val r = parseHttpRange("bytes=0-499", total)
-        assertTrue(r.isValid)
-        assertEquals(0L, r.start)
-        assertEquals(499L, r.end)
-        assertEquals(500L, r.contentLength)
+        val range = HttpRange.parse("bytes=0-499", 10000L)!!
+        assertEquals(0L, range.start)
+        assertEquals(499L, range.end)
+        assertEquals(500L, range.length)
     }
 
     @Test
     fun testOpenEndedRangeRequest() {
-        val total = 10000L
-        val r = parseHttpRange("bytes=2048-", total)
-        assertTrue(r.isValid)
-        assertEquals(2048L, r.start)
-        assertEquals(9999L, r.end)
-        assertEquals(7952L, r.contentLength)
+        val range = HttpRange.parse("bytes=2048-", 10000L)!!
+        assertEquals(2048L, range.start)
+        assertEquals(9999L, range.end)
+        assertEquals(7952L, range.length)
     }
 
     @Test
     fun testSuffixRangeRequest() {
-        val total = 10000L
-        val r = parseHttpRange("bytes=-500", total)
-        assertTrue(r.isValid)
-        assertEquals(9500L, r.start)
-        assertEquals(9999L, r.end)
-        assertEquals(500L, r.contentLength)
+        val range = HttpRange.parse("bytes=-500", 10000L)!!
+        assertEquals(9500L, range.start)
+        assertEquals(9999L, range.end)
+        assertEquals(500L, range.length)
     }
 
     @Test
     fun testOutOfBoundsRangeRequest() {
-        val total = 10000L
-        val r = parseHttpRange("bytes=12000-15000", total)
-        assertFalse(r.isValid)
+        assertNull(HttpRange.parse("bytes=12000-15000", 10000L))
     }
 }
