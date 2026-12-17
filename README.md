@@ -6,6 +6,15 @@ An end-to-end, high-security local media streaming solution consisting of:
 
 ---
 
+## What's New in Android app v2.1.0
+
+- **Share a link to a file:** long-press any file in the **Files** tab to get a ready-made streaming link (`https://<phone address>:<port>/stream/<file>?pin=<PIN>`) for each address the phone has. You can copy a link or share it from the dialog, so there is no need to type the endpoint and PIN by hand. If the server is off, long-pressing a file starts it.
+- **Only with the PIN on:** links are made only when **Allow a 4-digit PIN** is turned on in Settings, because the link carries the PIN. With the PIN off, a long-press explains this instead.
+
+The connection protocol is unchanged, so the laptop players keep working.
+
+---
+
 ## What's New in Android app v2.0.0
 
 - **New design:** Material 3 Expressive with **Server**, **Files** and **Settings** screens, wallpaper colours, light and dark themes, a side rail on tablets and in landscape, and a new icon.

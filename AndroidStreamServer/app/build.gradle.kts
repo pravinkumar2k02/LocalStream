@@ -21,8 +21,8 @@ android {
         applicationId = "com.localstream.server"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.0.0"
+        versionCode = 10
+        versionName = "2.1.0"
     }
 
     signingConfigs {

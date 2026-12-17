@@ -1,11 +1,25 @@
 package com.localstream.server.ui
 
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import com.localstream.server.service.ServerStatus
+import com.localstream.server.util.StreamLink
+import com.localstream.server.util.StreamLinks
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -52,7 +66,23 @@ fun FilesScreen(viewModel: StreamingViewModel) {
     val files by viewModel.files.collectAsStateWithLifecycle()
     val folderName by viewModel.folderName.collectAsStateWithLifecycle()
     val scanning by viewModel.scanning.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val status by viewModel.status.collectAsStateWithLifecycle()
+    val addresses by viewModel.addresses.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     var query by rememberSaveable { mutableStateOf("") }
+    var linkFileId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Pressing and holding a file makes a link for it and switches the server on. The link
+    // carries the PIN, so it only works while the PIN is on.
+    val onFileLongPress: (MediaFile) -> Unit = { file ->
+        if (settings.pinAuthEnabled) {
+            viewModel.startServerIfOff()
+            linkFileId = file.id
+        } else {
+            Toast.makeText(context, "Turn on \"Allow a 4-digit PIN\" in Settings to make links", Toast.LENGTH_LONG).show()
+        }
+    }
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) viewModel.chooseFolder(uri)
@@ -141,8 +171,18 @@ fun FilesScreen(viewModel: StreamingViewModel) {
                                 .padding(bottom = 8.dp)
                         )
                     }
+                    if (settings.pinAuthEnabled) {
+                        item(key = "hint") {
+                            Text(
+                                "Press and hold a file to make a link you can share",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                            )
+                        }
+                    }
                     itemsIndexed(matches, key = { _, file -> file.id }) { index, file ->
-                        FileRow(file, index, matches.size)
+                        FileRow(file, index, matches.size, onLongPress = { onFileLongPress(file) })
                     }
                     if (matches.isEmpty()) {
                         item(key = "none") {
@@ -153,13 +193,79 @@ fun FilesScreen(viewModel: StreamingViewModel) {
             }
         }
     }
+
+    files.firstOrNull { it.id == linkFileId }?.let { file ->
+        val running = status as? ServerStatus.Running
+        val links = StreamLinks.forFile(file, settings, running?.port ?: settings.port, addresses)
+        if (links.isEmpty()) {
+            // The PIN was switched off while this was open
+            linkFileId = null
+        } else {
+            StreamLinkDialog(file, links, status, onDismiss = { linkFileId = null })
+        }
+    }
 }
 
 @Composable
-private fun FileRow(file: MediaFile, index: Int, count: Int) {
+private fun StreamLinkDialog(file: MediaFile, links: List<StreamLink>, status: ServerStatus, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    when (status) {
+                        is ServerStatus.Running -> "The server is on. Open this link on a laptop or phone on the same Wi-Fi or hotspot."
+                        ServerStatus.Starting -> "Starting the server. The link works in a moment."
+                        is ServerStatus.Failed -> "The server could not start: ${status.message}"
+                        ServerStatus.Stopped -> "The server is off. Start it on the Server tab for the link to work."
+                    },
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                links.forEach { link ->
+                    Column(modifier = Modifier.clickable { copyToClipboard(context, link.url, "Link copied") }) {
+                        Text(link.label, style = MaterialTheme.typography.labelMedium)
+                        Text(link.url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                Text(
+                    "Anyone with the link can play this file while the PIN is on. A new PIN in Settings stops old links.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { shareLink(context, file.name, links.first().url) }) { Text("Share") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { copyToClipboard(context, links.first().url, "Link copied") }) { Text("Copy") }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        }
+    )
+}
+
+private fun shareLink(context: Context, fileName: String, url: String) {
+    val send = Intent(Intent.ACTION_SEND)
+        .setType("text/plain")
+        .putExtra(Intent.EXTRA_SUBJECT, fileName)
+        .putExtra(Intent.EXTRA_TEXT, url)
+    context.startActivity(Intent.createChooser(send, "Share link"))
+}
+
+@Composable
+private fun FileRow(file: MediaFile, index: Int, count: Int, onLongPress: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     SegmentedListItem(
         onClick = {},
+        onLongClick = onLongPress,
+        onLongClickLabel = "Make a link to share",
         shapes = ListItemDefaults.segmentedShapes(index, count),
         colors = cardRowColors(),
         leadingContent = {

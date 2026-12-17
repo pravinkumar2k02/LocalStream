@@ -51,6 +51,14 @@ class StreamingViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Switches the server on if it is off, so a link made now plays at once. */
+    fun startServerIfOff() {
+        when (status.value) {
+            is ServerStatus.Running, ServerStatus.Starting -> refreshAddresses()
+            else -> toggleServer()
+        }
+    }
+
     fun update(transform: (ServerSettings) -> ServerSettings) = AppState.update(transform)
 
     fun setUseHttps(enabled: Boolean) {
